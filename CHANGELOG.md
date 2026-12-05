@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `app shadow` hashes the JSON keys in the path of each mismatch, as `app replay --redact`
+  does. Before, a key such as an email address (`$["alice@example.com"].plan`) was written in
+  plain text to `rust/app-cases/shadow/mismatches.jsonl`, printed for each request and listed in
+  the distinct differences, though the log says it keeps shapes only (#1741, #1751 by
+  @Sinfinal).
+- `app record` with no command after `--` names the reason: `no rust-anything.json in <folder>`
+  for a folder with no recording, or that `spec/cases/rust-anything.json` holds no `run` for an
+  app started with `new`. Its example names the folder that was asked for. Before, it said to
+  give the command with an example that used `.`, which recorded into the current folder, and a
+  new app ended at "empty command" (#1744 by @XiaoBinGan).
+- `map`, `rules` and `log` given a crate folder whose `rust-anything.json` no longer loads (a hand
+  edit that drops a required field) still use the repository its `root` names, as they do for a
+  manifest that loads. Before, `map` mapped the generated crate, listed its `index.cjs` wrapper as
+  a unit not ported yet, and `--write` put a `rust/PORT_MAP.md` inside the crate (#1743 by
+  @XiaoBinGan).
 - The Port page no longer tells Java ports to use the generated `src/utf16.rs`: only a TS/JS unit
   with string offsets gets one, and a Java port indexes through `encode_utf16()`. A test checks
   that a Java crate gets no `src/utf16.rs` (#1660, #1706 by @iyazici00).
