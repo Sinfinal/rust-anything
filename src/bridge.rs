@@ -445,6 +445,15 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
     for t in &types {
         let mut keys = property_key_counts(t);
         for word in words(t) {
+            // A property key (`{ Name: string }`) names no type: use up one key occurrence.
+            let is_key = keys.get_mut(&word).is_some_and(|n| {
+                let key = *n > 0;
+                *n = n.saturating_sub(1);
+                key
+            });
+            if is_key {
+                continue;
+            }
             match word.as_str() {
                 "RegExp" => return Some("takes or returns a RegExp".into()),
                 "Generator" | "Iterator" | "IterableIterator" | "AsyncGenerator"
@@ -452,6 +461,12 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                     return Some(format!("uses `{word}`, a lazy iterator"));
                 }
                 "Function" => return Some("takes or returns a function".into()),
+                "symbol" | "Symbol" => {
+                    return Some(
+                        "takes or returns a symbol: its identity does not survive the bridge"
+                            .into(),
+                    );
+                }
                 _ => {}
             }
             if f.type_params.contains(&word) {
@@ -465,14 +480,7 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
             {
                 return Some(format!("uses `{word}`, which has function members"));
             }
-            // A property key (`{ Name: string }`) names no type: use up one key occurrence.
-            let is_key = keys.get_mut(&word).is_some_and(|n| {
-                let key = *n > 0;
-                *n = n.saturating_sub(1);
-                key
-            });
             if ts
-                && !is_key
                 && let Some(why) = by_name
                     .get_or_insert_with(|| TypesByName::new(local_types))
                     .opaque(&word)
@@ -3535,6 +3543,10 @@ mod tests {
             export function createLineIndex(text: string): LineIndex { return null! }\n\
             export function* walk(tree: object) {}\n\
             export function sortTree(tree: object, compare: (a: string, b: string) => number) {}\n\
+            export function tag(name: string): symbol { return Symbol(name) }\n\
+            export function label(s: symbol): string { return s.description ?? '' }\n\
+            export function uniqueTag(): unique symbol { return Symbol('u') as any }\n\
+            export function ticker(q: { symbol: string }): string { return q.symbol }\n\
             export function contains(range: Range, offset: number): boolean { return true }\n";
         let types = local_types("a.ts", source);
         let reasons: Vec<(String, Option<String>)> = exported_functions("a.ts", source)
@@ -3553,7 +3565,10 @@ mod tests {
                 "globToRegExp",
                 "createLineIndex",
                 "walk",
-                "sortTree"
+                "sortTree",
+                "tag",
+                "label",
+                "uniqueTag"
             ]
         );
     }
