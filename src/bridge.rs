@@ -281,6 +281,49 @@ impl<'a> TypesByName<'a> {
         self.walk(name, &mut std::collections::HashSet::new())
     }
 
+    fn has_symbols(&self, name: &str) -> bool {
+        self.walk_symbols(name, &mut std::collections::HashSet::new())
+    }
+
+    fn walk_symbols<'s>(
+        &'s self,
+        name: &'s str,
+        seen: &mut std::collections::HashSet<&'s str>,
+    ) -> bool {
+        if !seen.insert(name) {
+            return false;
+        }
+        let Some(t) = self.by_name.get(name) else {
+            return false;
+        };
+        let body = local_type_rhs(&t.text);
+        let mut keys = property_key_counts(body);
+        let clean = without_literals(body);
+        for word in clean
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| !w.is_empty())
+        {
+            let is_key = keys.get_mut(word).is_some_and(|n| {
+                let key = *n > 0;
+                *n = n.saturating_sub(1);
+                key
+            });
+            if is_key {
+                continue;
+            }
+            if matches!(word, "symbol" | "Symbol") {
+                return true;
+            }
+            if word != name
+                && let Some((&next, _)) = self.by_name.get_key_value(word)
+                && self.walk_symbols(next, seen)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn walk<'s>(&'s self, name: &'s str, seen: &mut std::collections::HashSet<&'s str>) -> bool {
         if !seen.insert(name) {
             return false;
@@ -443,8 +486,9 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
         .any(|e| f.file.ends_with(&format!(".{e}")));
     let mut by_name: Option<TypesByName> = None;
     for t in &types {
-        let mut keys = property_key_counts(t);
-        for word in words(t) {
+        let scan = type_for_scan(t);
+        let mut keys = property_key_counts(scan);
+        for word in words(scan) {
             // A property key (`{ Name: string }`) names no type: use up one key occurrence.
             let is_key = keys.get_mut(&word).is_some_and(|n| {
                 let key = *n > 0;
@@ -481,6 +525,15 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                 return Some(format!("uses `{word}`, which has function members"));
             }
             if ts
+                && by_name
+                    .get_or_insert_with(|| TypesByName::new(local_types))
+                    .has_symbols(&word)
+            {
+                return Some(format!(
+                    "uses `{word}`, which contains a symbol: its identity does not survive the bridge"
+                ));
+            }
+            if ts
                 && let Some(why) = by_name
                     .get_or_insert_with(|| TypesByName::new(local_types))
                     .opaque(&word)
@@ -496,14 +549,78 @@ fn after_name(rest: &str, end: usize) -> &str {
     &rest[end..]
 }
 
+/// Strip the declaration header (`export interface Name`, `type Name`) from a local TS type text
+/// so `Name` itself is not scanned while `extends ...`, `= ...`, and `{ ... }` remain intact.
+fn local_type_rhs(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    for kw in ["export", "declare", "interface", "type"] {
+        if let Some(after) = rest.strip_prefix(kw)
+            && after.starts_with(char::is_whitespace)
+        {
+            rest = after.trim_start();
+        }
+    }
+    rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Drop the parameter subject of a TS type predicate (`symbol is string` -> `string`,
+/// `asserts symbol is string` -> `string`) so the parameter name is not read as a type name.
+fn type_for_scan(t: &str) -> &str {
+    let trimmed = t.trim();
+    let is_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if let Some(after_asserts) = trimmed.strip_prefix("asserts ") {
+        let rest = after_asserts.trim_start();
+        if let Some((subject, target)) = rest.split_once(" is ")
+            && is_ident(subject.trim())
+        {
+            return target;
+        }
+        if is_ident(rest) {
+            return "";
+        }
+    } else if let Some((subject, target)) = trimmed.split_once(" is ")
+        && is_ident(subject.trim())
+    {
+        return target;
+    }
+    t
+}
+
+/// Whether `prefix` ends in a position where a TS property key or labeled member can start
+/// (`{`, `;`, `,`, `(`, `[`, newline, or `readonly` after one of those) — never after `?`, `|`,
+/// or `&` in conditional/union/intersection types.
+fn is_property_key_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches([' ', '\t', '\r']);
+    if trimmed.is_empty() || trimmed.ends_with(['{', ';', ',', '(', '[', '\n']) {
+        return true;
+    }
+    if let Some(before) = trimmed.strip_suffix("readonly") {
+        let boundary = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        return boundary && is_property_key_prefix(before);
+    }
+    false
+}
+
 /// How many times each name in `t` is a property key (`{ Name: string }`, `Name?: number`) and so
 /// names no type there.
 fn property_key_counts(t: &str) -> std::collections::HashMap<String, usize> {
     static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let key =
         KEY.get_or_init(|| regex::Regex::new(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\??\s*:").unwrap());
+    let clean = without_literals(t);
     let mut counts = std::collections::HashMap::new();
-    for found in key.captures_iter(&without_literals(t)) {
+    for found in key.captures_iter(&clean) {
+        let start = found.get(1).unwrap().start();
+        if !is_property_key_prefix(&clean[..start]) {
+            continue;
+        }
         *counts.entry(found[1].to_string()).or_insert(0) += 1;
     }
     counts
@@ -3569,6 +3686,42 @@ mod tests {
                 "tag",
                 "label",
                 "uniqueTag"
+            ]
+        );
+    }
+
+    #[test]
+    fn symbol_and_property_key_edge_cases() {
+        let source = "\
+            export interface Payload { id: symbol }\n\
+            export interface Nested { inner: Payload }\n\
+            export interface SafeKey { symbol: string; Function: string }\n\
+            export function echoDirect(p: Payload): Payload { return p }\n\
+            export function echoNested(p: Nested): Nested { return p }\n\
+            export function echoWrapped(p: { Function: Payload }): { Function: Payload } { return p }\n\
+            export function keepPropNames(p: { Function: string; symbol: string }): string { return p.symbol }\n\
+            export function keepSafeInterface(p: SafeKey): string { return p.symbol }\n\
+            export function condRegExp(): number extends number ? RegExp : string { return /x/ }\n\
+            export function isText(symbol: unknown): symbol is string { return typeof symbol === 'string' }\n\
+            export function isSym(x: unknown): x is symbol { return typeof x === 'symbol' }\n";
+        let types = local_types("a.ts", source);
+        let reasons: Vec<(String, Option<String>)> = exported_functions("a.ts", source)
+            .iter()
+            .map(|f| (f.name.clone(), js_only_reason(f, &types)))
+            .collect();
+        let js_only: Vec<&str> = reasons
+            .iter()
+            .filter(|(_, r)| r.is_some())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(
+            js_only,
+            [
+                "echoDirect",
+                "echoNested",
+                "echoWrapped",
+                "condRegExp",
+                "isSym"
             ]
         );
     }
