@@ -779,10 +779,11 @@ if args[0] == "-m":
     if len(args) < 2:
         sys.exit(2)
     modname = args[1]
+    launch_dir = os.getcwd()
     if sys.path:
-        sys.path[0] = ""
+        sys.path[0] = launch_dir
     else:
-        sys.path.insert(0, "")
+        sys.path.insert(0, launch_dir)
     sys.argv[:] = args[1:]
     try:
         prof.runcall(runpy.run_module, modname, run_name="__main__", alter_sys=True)
