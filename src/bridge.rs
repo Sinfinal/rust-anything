@@ -296,9 +296,11 @@ impl<'a> TypesByName<'a> {
         let Some(t) = self.by_name.get(name) else {
             return false;
         };
+        let params = interface_type_params(&t.text);
         let body = local_type_rhs(&t.text);
         let mut keys = property_key_counts(body);
         let clean = without_literals(body);
+        let mut after_typeof = false;
         for word in clean
             .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
             .filter(|w| !w.is_empty())
@@ -309,12 +311,21 @@ impl<'a> TypesByName<'a> {
                 key
             });
             if is_key {
+                after_typeof = false;
+                continue;
+            }
+            if word == "typeof" {
+                after_typeof = true;
+                continue;
+            }
+            if std::mem::take(&mut after_typeof) {
                 continue;
             }
             if matches!(word, "symbol" | "Symbol") {
                 return true;
             }
             if word != name
+                && !params.contains(&word)
                 && let Some((&next, _)) = self.by_name.get_key_value(word)
                 && self.walk_symbols(next, seen)
             {
@@ -488,6 +499,7 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
     for t in &types {
         let scan = type_for_scan(t);
         let mut keys = property_key_counts(scan);
+        let mut after_typeof = false;
         for word in words(scan) {
             // A property key (`{ Name: string }`) names no type: use up one key occurrence.
             let is_key = keys.get_mut(&word).is_some_and(|n| {
@@ -496,8 +508,14 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                 key
             });
             if is_key {
+                after_typeof = false;
                 continue;
             }
+            if word == "typeof" {
+                after_typeof = true;
+                continue;
+            }
+            let is_typeof_operand = std::mem::take(&mut after_typeof);
             match word.as_str() {
                 "RegExp" => return Some("takes or returns a RegExp".into()),
                 "Generator" | "Iterator" | "IterableIterator" | "AsyncGenerator"
@@ -505,7 +523,7 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                     return Some(format!("uses `{word}`, a lazy iterator"));
                 }
                 "Function" => return Some("takes or returns a function".into()),
-                "symbol" | "Symbol" => {
+                "symbol" | "Symbol" if !is_typeof_operand => {
                     return Some(
                         "takes or returns a symbol: its identity does not survive the bridge"
                             .into(),
@@ -525,6 +543,7 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                 return Some(format!("uses `{word}`, which has function members"));
             }
             if ts
+                && !is_typeof_operand
                 && by_name
                     .get_or_insert_with(|| TypesByName::new(local_types))
                     .has_symbols(&word)
@@ -549,18 +568,83 @@ fn after_name(rest: &str, end: usize) -> &str {
     &rest[end..]
 }
 
-/// Strip the declaration header (`export interface Name`, `type Name`) from a local TS type text
-/// so `Name` itself is not scanned while `extends ...`, `= ...`, and `{ ... }` remain intact.
+/// Strip the `interface Name` declaration header from an interface's `LocalType.text` so `Name`
+/// itself is not scanned while `extends ...` and `{ ... }` remain intact. Type-alias `LocalType`
+/// texts already store only the alias right-hand side and are returned unchanged.
 fn local_type_rhs(text: &str) -> &str {
     let mut rest = text.trim_start();
-    for kw in ["export", "declare", "interface", "type"] {
+    for kw in ["export", "declare"] {
         if let Some(after) = rest.strip_prefix(kw)
             && after.starts_with(char::is_whitespace)
         {
             rest = after.trim_start();
         }
     }
-    rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+    let Some(after_iface) = rest
+        .strip_prefix("interface")
+        .filter(|s| s.starts_with(char::is_whitespace))
+    else {
+        return text;
+    };
+    after_iface
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Locally bound type parameter names declared on an interface (`interface Box<T, U = string>`).
+fn interface_type_params(text: &str) -> Vec<&str> {
+    let rhs = local_type_rhs(text);
+    if std::ptr::eq(rhs, text) {
+        return Vec::new();
+    }
+    let Some(after_lt) = rhs.trim_start().strip_prefix('<') else {
+        return Vec::new();
+    };
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, c) in after_lt.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return Vec::new();
+    };
+    let inside = &after_lt[..end];
+    let mut params = Vec::new();
+    let mut nested = 0usize;
+    let mut start = 0usize;
+    for (i, c) in inside.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => nested += 1,
+            '>' | ')' | ']' | '}' => nested = nested.saturating_sub(1),
+            ',' if nested == 0 => {
+                if let Some(p) = inside[start..i]
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+                    .find(|w| !w.is_empty())
+                {
+                    params.push(p);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = inside[start..]
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .find(|w| !w.is_empty())
+    {
+        params.push(p);
+    }
+    params
 }
 
 /// Drop the parameter subject of a TS type predicate (`symbol is string` -> `string`,
@@ -626,22 +710,48 @@ fn property_key_counts(t: &str) -> std::collections::HashMap<String, usize> {
     counts
 }
 
-/// `t` with the insides of string literals blanked (`'A' | 'B'` names no type `A`).
+/// `t` with the insides of string literals and comments blanked (`'A' | 'B'` and `/* symbol */`
+/// name no types), preserving newlines.
 fn without_literals(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut quote = None;
-    for c in t.chars() {
-        match (quote, c) {
-            (None, '\'' | '"' | '`') => {
-                quote = Some(c);
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && chars.peek().is_some() {
+                let next = chars.next().unwrap();
+                out.push(' ');
+                out.push(if next == '\n' { '\n' } else { ' ' });
+                continue;
+            }
+            quote = (c != q).then_some(q);
+            out.push(if c == '\n' { '\n' } else { ' ' });
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+            out.push(' ');
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push_str("  ");
+            let mut prev = '\0';
+            for d in chars.by_ref() {
+                out.push(if d == '\n' { '\n' } else { ' ' });
+                if prev == '*' && d == '/' {
+                    break;
+                }
+                prev = d;
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            out.push_str("  ");
+            for d in chars.by_ref() {
+                if d == '\n' {
+                    out.push('\n');
+                    break;
+                }
                 out.push(' ');
             }
-            (Some(q), c) if c == q => {
-                quote = None;
-                out.push(' ');
-            }
-            (Some(_), _) => out.push(' '),
-            (None, c) => out.push(c),
+        } else {
+            out.push(c);
         }
     }
     out
@@ -3696,9 +3806,23 @@ mod tests {
             export interface Payload { id: symbol }\n\
             export interface Nested { inner: Payload }\n\
             export interface SafeKey { symbol: string; Function: string }\n\
+            export type Token = symbol\n\
+            export type Wrapper<T> = Payload\n\
+            export interface Box<Payload> { value: Payload }\n\
+            export interface Commented { /* symbol */ x: number }\n\
+            export interface TypeofSym { id: typeof symbol }\n\
             export function echoDirect(p: Payload): Payload { return p }\n\
             export function echoNested(p: Nested): Nested { return p }\n\
             export function echoWrapped(p: { Function: Payload }): { Function: Payload } { return p }\n\
+            export function takeToken(t: Token): string { return String(t) }\n\
+            export function takeWrappedAlias(w: Wrapper<string>): string { return String(w) }\n\
+            export function echoBoxString(p: Box<string>): Box<string> { return p }\n\
+            export function echoBoxPayload(p: Box<Payload>): Box<Payload> { return p }\n\
+            export function keepCommentedProp(p: { /* metadata */ symbol: string }): string { return p.symbol }\n\
+            export function keepCommentedInterface(p: Commented): number { return p.x }\n\
+            export function keepTypeofSym(p: TypeofSym): number { return p.id }\n\
+            export function keepDirectTypeof(x: typeof symbol): number { return x }\n\
+            export function blockTypeofKey(p: { typeof: symbol }): string { return String(p) }\n\
             export function keepPropNames(p: { Function: string; symbol: string }): string { return p.symbol }\n\
             export function keepSafeInterface(p: SafeKey): string { return p.symbol }\n\
             export function condRegExp(): number extends number ? RegExp : string { return /x/ }\n\
@@ -3720,6 +3844,10 @@ mod tests {
                 "echoDirect",
                 "echoNested",
                 "echoWrapped",
+                "takeToken",
+                "takeWrappedAlias",
+                "echoBoxPayload",
+                "blockTypeofKey",
                 "condRegExp",
                 "isSym"
             ]
